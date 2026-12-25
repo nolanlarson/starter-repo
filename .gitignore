@@ -6,25 +6,35 @@ __pycache__/
 .venv/
 venv/
 .env
+.env.*
+!.env.example
+.envrc
 
 # Editor
 .vscode/*
 !.vscode/extensions.json
 .DS_Store
 
-# Test / coverage
+# Test / coverage / eval results
 .pytest_cache/
 .coverage
 htmlcov/
+.deepeval/
+.deepeval-results/
+deepeval-results/
 
 # Build
 build/
 dist/
 *.egg-info/
 
-# scratch files
+# scratch files and local records
 scratch/
 copilot_prompts.txt
+*.log
+logs/
+*.session.json
+*.transcript.json
 
 # Beads state/config is initialized independently in each clone.
 .beads/
