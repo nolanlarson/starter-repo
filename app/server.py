@@ -5,20 +5,32 @@ import asyncio
 import json
 import logging
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from time import perf_counter
 from typing import Any
 from urllib.parse import urlparse
+from uuid import uuid4
 
 from app.agent import MAX_PROMPT_CHARS, stream_agent_response
 
+LOGGER = logging.getLogger(__name__)
+
 
 class AgentRequestHandler(BaseHTTPRequestHandler):
+    def _start_request(self) -> str:
+        request_id = uuid4().hex
+        self.request_id = request_id
+        self.request_started_at = perf_counter()
+        return request_id
+
     def do_GET(self) -> None:
+        self._start_request()
         if urlparse(self.path).path == "/health":
             self._send_json(200, {"status": "ok"})
             return
         self._send_json(404, {"error": "not found"})
 
     def do_POST(self) -> None:
+        request_id = self._start_request()
         if urlparse(self.path).path != "/stream":
             self._send_json(404, {"error": "not found"})
             return
@@ -48,12 +60,12 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
         try:
-            asyncio.run(self._stream_events(prompt))
+            asyncio.run(self._stream_events(prompt, request_id))
         except (BrokenPipeError, ConnectionResetError):
             pass
 
-    async def _stream_events(self, prompt: str) -> None:
-        async for event in stream_agent_response(prompt):
+    async def _stream_events(self, prompt: str, request_id: str) -> None:
+        async for event in stream_agent_response(prompt, request_id=request_id):
             encoded = json.dumps(event, ensure_ascii=False)
             self.wfile.write(f"data: {encoded}\n\n".encode("utf-8"))
             self.wfile.flush()
@@ -67,7 +79,19 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def log_message(self, format_string: str, *args: object) -> None:
-        print(f"[{self.log_date_time_string()}] {format_string % args}")
+        status = args[1] if len(args) > 1 else None
+        duration_ms = round(
+            (perf_counter() - self.request_started_at) * 1000, 2
+        )
+        record = {
+            "event": "http_request",
+            "request_id": self.request_id,
+            "method": self.command,
+            "path": urlparse(self.path).path,
+            "status": status,
+            "duration_ms": duration_ms,
+        }
+        LOGGER.info(json.dumps(record, sort_keys=True))
 
 
 def main() -> None:

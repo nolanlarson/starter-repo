@@ -3,7 +3,13 @@ import json
 import unittest
 from unittest.mock import patch
 
-from claude_agent_sdk import ResultMessage
+from claude_agent_sdk import (
+    AssistantMessage,
+    ResultMessage,
+    ServerToolResultBlock,
+    ServerToolUseBlock,
+    UserMessage,
+)
 
 from app.agent import (
     MAX_AGENT_TURNS,
@@ -164,6 +170,10 @@ class AgentStreamTests(unittest.TestCase):
 
     def test_structured_request_log_excludes_prompt_and_response(self):
         with (
+            patch.dict(
+                "os.environ",
+                {"ENABLE_AGENT_TRACE_LOGGING": "false"},
+            ),
             patch(
                 "app.agent._claude_text_chunks",
                 side_effect=fake_claude_response,
@@ -180,6 +190,74 @@ class AgentStreamTests(unittest.TestCase):
         self.assertNotIn("private prompt sentinel", json.dumps(record))
         self.assertNotIn("Hello from Claude", json.dumps(record))
         self.assertEqual(events[-1]["type"], "usage")
+
+    def test_agent_trace_excludes_tool_payloads(self):
+        messages = [
+            AssistantMessage(
+                content=[
+                    ServerToolUseBlock(
+                        id="tool-1",
+                        name="web_search",
+                        input={"query": "private query sentinel"},
+                    )
+                ],
+                model="test-model",
+            ),
+            UserMessage(
+                content=[
+                    ServerToolResultBlock(
+                        tool_use_id="tool-1",
+                        content={"text": "private tool result sentinel"},
+                    )
+                ]
+            ),
+            ResultMessage(
+                subtype="success",
+                duration_ms=10,
+                duration_api_ms=8,
+                is_error=False,
+                num_turns=1,
+                session_id="test-session",
+            ),
+        ]
+
+        async def collect_chunks():
+            return [
+                chunk
+                async for chunk in _claude_text_chunks(
+                    "private prompt sentinel",
+                    {"request_id": "request-123"},
+                )
+            ]
+
+        with (
+            patch.dict(
+                "os.environ",
+                {"ENABLE_AGENT_TRACE_LOGGING": "true"},
+            ),
+            patch("claude_agent_sdk.ClaudeAgentOptions"),
+            patch(
+                "claude_agent_sdk.query",
+                return_value=fake_async_stream(*messages),
+            ),
+            self.assertLogs("app.agent", level="INFO") as captured,
+        ):
+            asyncio.run(collect_chunks())
+
+        records = [json.loads(record.getMessage()) for record in captured.records]
+        trace_records = [
+            record for record in records if record["event"] == "agent_trace"
+        ]
+        serialized = json.dumps(trace_records)
+        self.assertTrue(
+            any(record["phase"] == "claude_tool_call" for record in trace_records)
+        )
+        self.assertTrue(
+            any(record["phase"] == "claude_tool_result" for record in trace_records)
+        )
+        self.assertNotIn("private query sentinel", serialized)
+        self.assertNotIn("private tool result sentinel", serialized)
+        self.assertNotIn("private prompt sentinel", serialized)
 
     def test_streams_claude_tokens_and_completion(self):
         with patch(
@@ -233,7 +311,13 @@ class AgentStreamTests(unittest.TestCase):
 
     def test_claude_error_details_are_not_written_to_structured_logs(self):
         with (
-            patch.dict("os.environ", {"ENABLE_GEMINI_FALLBACK": "false"}),
+            patch.dict(
+                "os.environ",
+                {
+                    "ENABLE_GEMINI_FALLBACK": "false",
+                    "ENABLE_AGENT_TRACE_LOGGING": "false",
+                },
+            ),
             patch("app.agent._claude_text_chunks", side_effect=fail_before_output),
             self.assertLogs("app.agent", level="INFO") as captured,
         ):

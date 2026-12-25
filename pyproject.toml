@@ -14,6 +14,7 @@ agent-server = "app.server:main"
 agent-console = "app.console:main"
 agent-console-session = "app.console:main_session"
 agent-evals = "app.evals:main"
+claude-usage = "app.claude_usage:main"
 
 [dependency-groups]
 dev = ["pytest>=8.0"]

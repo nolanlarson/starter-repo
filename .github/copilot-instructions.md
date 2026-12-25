@@ -15,6 +15,8 @@
 
 ## Privacy and Tool Boundaries
 
+- Never read, open, search, inspect, or edit `.env` files. Use `.env.example`
+  as the reference for environment variable names and documentation.
 - Do not commit `.env`, credentials, or provider output containing user data.
 - Do not log prompts, responses, API keys, OAuth tokens, or raw provider error text.
 - Keep Claude restricted to `WebSearch` and `WebFetch`; do not add shell, filesystem, or other tools without an explicit design decision and documentation.

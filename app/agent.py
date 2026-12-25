@@ -56,6 +56,25 @@ def _claude_allowed_tools() -> list[str]:
     return ["WebSearch", "WebFetch"]
 
 
+def _agent_trace_enabled() -> bool:
+    value = os.getenv("ENABLE_AGENT_TRACE_LOGGING", "false")
+    return value.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _log_agent_trace(
+    request_id: str, phase: str, **details: object
+) -> None:
+    if not _agent_trace_enabled():
+        return
+    record = {
+        "event": "agent_trace",
+        "request_id": request_id,
+        "phase": phase,
+        **details,
+    }
+    LOGGER.info(json.dumps(record, sort_keys=True))
+
+
 def _claude_usage(message: object) -> dict[str, object]:
     from claude_agent_sdk import ResultMessage
 
@@ -109,8 +128,24 @@ def _estimate_gemini_cost(
 async def _claude_text_chunks(
     prompt: str, metrics: dict[str, object]
 ) -> AsyncIterator[str]:
-    from claude_agent_sdk import ClaudeAgentOptions, ResultMessage, StreamEvent, query
+    from claude_agent_sdk import (
+        AssistantMessage,
+        ClaudeAgentOptions,
+        HookEventMessage,
+        ResultMessage,
+        ServerToolResultBlock,
+        ServerToolUseBlock,
+        StreamEvent,
+        SystemMessage,
+        TextBlock,
+        ThinkingBlock,
+        ToolResultBlock,
+        ToolUseBlock,
+        UserMessage,
+        query,
+    )
 
+    request_id = str(metrics.get("request_id", ""))
     options = ClaudeAgentOptions(
         model=_configured_claude_model(),
         cli_path=_configured_claude_cli_path(),
@@ -120,9 +155,23 @@ async def _claude_text_chunks(
         include_partial_messages=True,
         permission_mode="default",
     )
+    _log_agent_trace(
+        request_id,
+        "claude_started",
+        model=_configured_claude_model(),
+        max_turns=MAX_AGENT_TURNS,
+    )
     async for message in query(prompt=prompt, options=options):
         if isinstance(message, ResultMessage):
             metrics.update(_claude_usage(message))
+            _log_agent_trace(
+                request_id,
+                "claude_finished",
+                subtype=message.subtype,
+                is_error=message.is_error,
+                num_turns=message.num_turns,
+                duration_ms=message.duration_ms,
+            )
             if message.is_error:
                 details = (
                     "; ".join(message.errors or [])
@@ -130,6 +179,46 @@ async def _claude_text_chunks(
                     or message.subtype
                 )
                 raise RuntimeError(f"Claude SDK returned {message.subtype}: {details}")
+            continue
+        if isinstance(message, SystemMessage):
+            _log_agent_trace(
+                request_id,
+                "claude_system_message",
+                subtype=message.subtype,
+            )
+            continue
+        if isinstance(message, HookEventMessage):
+            _log_agent_trace(
+                request_id,
+                "claude_hook_event",
+                hook_event=message.hook_event_name,
+            )
+            continue
+        if isinstance(message, AssistantMessage):
+            for block in message.content:
+                if isinstance(block, (ToolUseBlock, ServerToolUseBlock)):
+                    _log_agent_trace(
+                        request_id,
+                        "claude_tool_call",
+                        tool=block.name,
+                    )
+                elif isinstance(block, TextBlock):
+                    _log_agent_trace(request_id, "claude_text_block")
+                elif isinstance(block, ThinkingBlock):
+                    _log_agent_trace(request_id, "claude_thinking_block")
+            continue
+        if isinstance(message, UserMessage):
+            for block in message.content if isinstance(message.content, list) else []:
+                if isinstance(block, (ToolResultBlock, ServerToolResultBlock)):
+                    _log_agent_trace(
+                        request_id,
+                        "claude_tool_result",
+                        is_error=(
+                            bool(block.is_error)
+                            if isinstance(block, ToolResultBlock)
+                            else None
+                        ),
+                    )
             continue
         if not isinstance(message, StreamEvent):
             continue
@@ -194,10 +283,19 @@ def _finish_request(
     metrics["duration_ms"] = round((perf_counter() - started_at) * 1000, 2)
     record = {"event": "llm_request", "outcome": outcome, **metrics}
     LOGGER.info(json.dumps(record, sort_keys=True))
+    _log_agent_trace(
+        str(metrics["request_id"]),
+        "request_finished",
+        outcome=outcome,
+        provider=metrics.get("provider"),
+        fallback_used=metrics.get("fallback_used"),
+    )
     return {"type": "usage", **metrics, "outcome": outcome}
 
 
-async def stream_agent_response(prompt: str) -> AsyncIterator[AgentEvent]:
+async def stream_agent_response(
+    prompt: str, request_id: str | None = None
+) -> AsyncIterator[AgentEvent]:
     """Stream a Claude response, falling back to Gemini before any text is sent."""
     cleaned_prompt = prompt.strip()
     if not cleaned_prompt:
@@ -208,8 +306,9 @@ async def stream_agent_response(prompt: str) -> AsyncIterator[AgentEvent]:
         )
 
     started_at = perf_counter()
+    active_request_id = request_id or uuid4().hex
     metrics: dict[str, object] = {
-        "request_id": uuid4().hex,
+        "request_id": active_request_id,
         "provider": "claude",
         "model": _configured_claude_model(),
         "input_tokens": None,
@@ -218,13 +317,19 @@ async def stream_agent_response(prompt: str) -> AsyncIterator[AgentEvent]:
         "cost_basis": "claude_subscription",
         "fallback_used": False,
     }
+    _log_agent_trace(
+        active_request_id,
+        "request_started",
+        provider="claude",
+        model=_configured_claude_model(),
+    )
     yield {"type": "status", "text": "Connecting to Claude"}
     claude_error_detail: str | None = None
     if os.getenv("ANTHROPIC_API_KEY"):
         metrics["fallback_reason"] = "anthropic_api_key_present"
         first_chunk = None
     else:
-        claude_metrics: dict[str, object] = {}
+        claude_metrics: dict[str, object] = {"request_id": active_request_id}
         claude_stream = _claude_text_chunks(cleaned_prompt, claude_metrics)
         try:
             first_chunk = await anext(claude_stream, None)
@@ -253,6 +358,12 @@ async def stream_agent_response(prompt: str) -> AsyncIterator[AgentEvent]:
             return
 
         metrics["fallback_used"] = True
+        _log_agent_trace(
+            active_request_id,
+            "provider_fallback",
+            from_provider="claude",
+            to_provider="gemini",
+        )
         yield {
             "type": "status",
             "text": "Claude unavailable; trying Gemini text-only fallback (no web search)",

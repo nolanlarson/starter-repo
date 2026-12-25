@@ -1,1 +1,0 @@
-"""Starter repository package."""

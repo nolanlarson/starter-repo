@@ -104,6 +104,16 @@ claude setup-token
 Paste the printed token into `.env` as `CLAUDE_CODE_OAUTH_TOKEN`. This uses your
 Claude subscription allowance, shared with Claude chat and Claude Code; it is
 not a separate Claude API key or API credit balance. Keep the token private.
+Check the subscription usage exposed by Claude with:
+
+```bash
+uv run claude-usage
+```
+
+The command reads the same OAuth token and reports 0% as valid usage. If Claude
+temporarily rate-limits its usage endpoint, it prints an unavailable message
+instead of failing.
+
 The Claude model defaults to `claude-haiku-5-5`; set `CLAUDE_MODEL` in `.env`
 to another model available to your Claude Code account to override it.
 If `ANTHROPIC_API_KEY` is set in your shell, unset it before running the app:
@@ -159,6 +169,13 @@ Prompt and response text are deliberately excluded. Gemini cost values are
 estimates at the standard paid list rate for supported models, not invoices;
 Claude subscription usage has no per-request dollar estimate.
 
+The server also writes structured HTTP records to stdout. Set
+`ENABLE_AGENT_TRACE_LOGGING=true` to add sanitized Claude lifecycle records for
+request start, tool calls/results, text/thinking blocks, provider fallback, and
+completion. Trace records share the request ID with HTTP and LLM request logs,
+but never include prompts, responses, tool arguments/results, credentials, or
+raw provider errors.
+
 ## How the pieces fit
 
 - `app/agent.py` adapts Claude and Gemini text streams into structured events
@@ -170,6 +187,12 @@ Claude subscription usage has no per-request dollar estimate.
 - `tests/` contains unit tests for the pipeline event sequence and original
 	greeting scaffold.
 - `src/` retains the original minimal greeting example as a separate scaffold.
+
+For copyable templates to extend the Claude runtime with in-process Python
+tools, external MCP servers, or restricted subagents, see
+[Extending the Runtime Agent](docs/agent-extensions.md). These runtime
+integrations are configured in `app/agent.py`; they are separate from VS Code's
+MCP configuration.
 
 ## Dependency workflow
 

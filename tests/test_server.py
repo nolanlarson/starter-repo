@@ -8,6 +8,27 @@ from app.server import AgentRequestHandler
 
 
 class AgentServerTests(unittest.TestCase):
+    def test_structured_http_log_has_request_id_and_metadata(self):
+        handler = AgentRequestHandler.__new__(AgentRequestHandler)
+        handler.request_id = "request-123"
+        handler.request_started_at = 0
+        handler.command = "POST"
+        handler.path = "/stream?private=query"
+
+        with (
+            patch("app.server.perf_counter", return_value=0.125),
+            self.assertLogs("app.server", level="INFO") as captured,
+        ):
+            handler.log_message('"POST /stream" %s %s', "POST /stream", 200, "-")
+
+        record = json.loads(captured.records[0].getMessage())
+        self.assertEqual(record["event"], "http_request")
+        self.assertEqual(record["request_id"], "request-123")
+        self.assertEqual(record["method"], "POST")
+        self.assertEqual(record["path"], "/stream")
+        self.assertEqual(record["status"], 200)
+        self.assertEqual(record["duration_ms"], 125.0)
+
     def test_rejects_oversized_prompt_before_starting_agent(self):
         body = json.dumps({"prompt": "x" * (MAX_PROMPT_CHARS + 1)}).encode()
         handler = AgentRequestHandler.__new__(AgentRequestHandler)
